@@ -6,6 +6,7 @@ import {
   ExportOutlined,
   PlusOutlined,
 } from "@ant-design/icons";
+import UpdateChecker from "./UpdateChecker";
 
 interface HeaderBarProps {
   onUploadClick: () => void;
@@ -60,6 +61,7 @@ function HeaderBar({
       </div>
 
       <div className="header-right">
+        <UpdateChecker />
         <Button
           icon={<ExportOutlined />}
           loading={exporting}

@@ -73,6 +73,9 @@ fn save_files(files: Vec<ExportFile>) -> ExportOutcome {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        // 自动更新：检查 / 下载 / 静默安装（Windows 走 NSIS），配合 plugin-process 重启
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .invoke_handler(tauri::generate_handler![greet, save_files])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

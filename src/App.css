@@ -199,17 +199,26 @@ body {
   display: flex;
   align-items: center;
   gap: 12px;
+  /* 窗口较窄时优先保住右侧操作区（检查更新/导出/开始处理），
+     中段提示文字收缩省略 */
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .header-hint {
   font-size: 12px;
   color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .header-right {
   display: flex;
   align-items: center;
   gap: 10px;
+  flex: none;
 }
 
 /* ===== 左侧功能区 ===== */

@@ -1,0 +1,51 @@
+name: Release
+
+# 打 tag（如 v0.2.0）自动构建 Windows 安装包 + 更新包 + latest.json，并发布 Release。
+# 程序端的 updater endpoints 指向 releases/latest/download/latest.json。
+on:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  release:
+    permissions:
+      contents: write
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build and publish
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # 私钥内容 = %USERPROFILE%\.tauri\ps-photo.key 的完整文本
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          # 生成密钥时若设置了密码，把它填到仓库 Secret；空密码可删掉这两行
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: ${{ github.ref_name }}
+          releaseName: "PS Photo ${{ github.ref_name }}"
+          releaseBody: "更新说明：请在此处补充本次改动。"
+          releaseDraft: false
+          prerelease: false
+          # 自动生成并上传 latest.json（updater 依赖它判断版本）
+          includeUpdaterJson: true
