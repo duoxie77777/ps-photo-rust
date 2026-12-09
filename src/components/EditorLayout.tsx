@@ -1,5 +1,5 @@
-import { useCallback, useMemo, useRef, useState } from "react";
-import { App, Checkbox, Modal, Radio } from "antd";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { App, Checkbox, Modal, Progress, Radio } from "antd";
 import { CloudUploadOutlined } from "@ant-design/icons";
 import HeaderBar from "./HeaderBar";
 import ToolPanel from "./ToolPanel";
@@ -7,8 +7,12 @@ import PreviewArea from "./PreviewArea";
 import ImagePanel from "./ImagePanel";
 import { exportAll } from "./exportUtil";
 import { exportSingle } from "./exportUtil";
-import { composeWatermark } from "./composeWatermark";
-import { createThumbAndDisplay } from "./thumb";
+import { composeWatermarkChain } from "./composeWatermark";
+import { createScaledMeta, createThumbAndDisplay } from "./thumb";
+import {
+  formatSkipSummary,
+  validateImportFiles,
+} from "./importValidation";
 import type {
   DatetimeLogoValues,
   GeoInfoLogoValues,
@@ -49,6 +53,17 @@ function clonePlan(plan: WatermarkPlan): WatermarkPlan {
     scales: plan.scales ? structuredClone(plan.scales) : undefined,
   };
 }
+
+/** 让出主线程一帧：批量处理时在图片之间插入，缓解大画布连续创建导致的卡顿/掉上下文 */
+const yieldToUi = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+/**
+ * 空位置/空倍率的「常量空对象」：
+ * 直接写 `?? {}` 每次渲染都会产生新对象，会让预览合成 effect 以为参数变了而反复重合成
+ * （大图上就是明显的卡顿）。用固定引用可彻底避免这类无意义的重算。
+ */
+const EMPTY_POSITIONS: Record<string, never> = {};
+const EMPTY_SCALES: Record<string, never> = {};
 
 function EditorLayout() {
   const { message, modal } = App.useApp();
@@ -107,6 +122,15 @@ function EditorLayout() {
   const [adding, setAdding] = useState(false);
   /** 进行中的缩略图任务数：并发导入时等所有批次都结束再收尾 */
   const thumbTasksRef = useRef(0);
+  /** 导入进度：phase=校验/生成缩略图；done/total 用于进度条；skipped 记录跳过张数 */
+  const [importProgress, setImportProgress] = useState<{
+    phase: "validating" | "thumb";
+    done: number;
+    total: number;
+    skipped: number;
+  } | null>(null);
+  /** 懒生成预览大图时的进行中 id（防止同一张重复触发） */
+  const displayPendingRef = useRef<Set<string>>(new Set());
   /** 各预设按横/竖屏方向独立的水印位置（全局默认方案，预览中可拖拽调整） */
   const [watermarkPositions, setWatermarkPositions] =
     useState<WatermarkPositionsMap>({});
@@ -132,74 +156,125 @@ function EditorLayout() {
 
   const triggerUpload = useCallback(() => fileInputRef.current?.click(), []);
 
-  const handleFiles = (files: File[] | null) => {
-    if (!files || files.length === 0) return;
-    const newItems: PhotoItem[] = files.map((file, idx) => ({
-      id: `origin-${Date.now()}-${idx}-${file.name}`,
-      name: file.name,
-      url: URL.createObjectURL(file),
-      size: file.size,
-    }));
-    setOriginals((prev) => [...prev, ...newItems]);
-    // 首次导入时选中第一张；后续追加不打断当前查看
-    setCurrentId((prev) => prev ?? newItems[0]?.id ?? null);
-    // 后台分批为新增图片生成缩略图（避免一次性解码大量全尺寸原图导致卡顿）
+  const handleFiles = (inputFiles: File[] | null) => {
+    if (!inputFiles || inputFiles.length === 0) return;
+    const stamp = Date.now();
+    // 校验在后台进行：先显示「校验中」，避免大批量时界面无反馈
     setAdding(true);
-    thumbTasksRef.current += 1;
-    void generateThumbsForOriginals(newItems, files).finally(() => {
+    setImportProgress({
+      phase: "validating",
+      done: 0,
+      total: inputFiles.length,
+      skipped: 0,
+    });
+    void (async () => {
+      const { accepted, skipped } = await validateImportFiles(
+        inputFiles,
+        originals,
+      );
+      const skippedCount = skipped.reduce((n, s) => n + s.names.length, 0);
+      if (skipped.length > 0) {
+        message.warning(`已跳过 ${formatSkipSummary(skipped)}`);
+      }
+      if (accepted.length === 0) {
+        setImportProgress(null);
+        setAdding(false);
+        return;
+      }
+      const newItems: PhotoItem[] = accepted.map((file, idx) => ({
+        id: `origin-${stamp}-${idx}-${file.name}`,
+        name: file.name,
+        url: URL.createObjectURL(file),
+        size: file.size,
+      }));
+      setOriginals((prev) => [...prev, ...newItems]);
+      // 首次导入时选中第一张；后续追加不打断当前查看
+      setCurrentId((prev) => prev ?? newItems[0]?.id ?? null);
+      setImportProgress({
+        phase: "thumb",
+        done: 0,
+        total: newItems.length,
+        skipped: skippedCount,
+      });
+      thumbTasksRef.current += 1;
+      await generateThumbsForOriginals(newItems, accepted, (done) => {
+        setImportProgress({
+          phase: "thumb",
+          done,
+          total: newItems.length,
+          skipped: skippedCount,
+        });
+      });
       thumbTasksRef.current -= 1;
       if (thumbTasksRef.current <= 0) {
         thumbTasksRef.current = 0;
         setAdding(false);
+        message.success(
+          `已添加 ${newItems.length} 张图片${skippedCount ? `，跳过 ${skippedCount} 张` : ""}`,
+        );
+        // 进度条短暂保留后收起
+        setTimeout(() => setImportProgress(null), 800);
       }
-    });
+    })();
+  };
+
+  /** 根据文件体积自适应并发：小图多一点并行，大图串行以免挤爆显存 */
+  const pickChunk = (blobs: Blob[]) => {
+    if (blobs.length === 0) return 2;
+    const avg = blobs.reduce((s, b) => s + b.size, 0) / blobs.length;
+    if (avg >= 20 * 1024 * 1024) return 1;
+    if (avg >= 8 * 1024 * 1024) return 2;
+    if (avg >= 3 * 1024 * 1024) return 3;
+    return 6;
   };
 
   /**
-   * 为新导入的图片分批生成缩略图 + 预览大图（同一张原图只完整解码一次），
-   * 生成完一批回写一批，右栏卡片渐进显示小图、预览区则改用降采样大图。
+   * 为新导入的图片只生成卡片小图（480px）。
+   * 预览大图（2048px）改为「点开该图时才生成」，避免一次性为上百张图做重编码；
+   * 生成完一批回写一批，右栏卡片渐进显示。
    */
-  const generateThumbsForOriginals = async (items: PhotoItem[], blobs: Blob[]) => {
-    const CHUNK = 2; // 同时解码张数：一次解码 + 两级缩略比较吃内存，比原来更保守
-    for (let i = 0; i < items.length; i += CHUNK) {
-      const slice = items.slice(i, i + CHUNK);
-      const results = await Promise.all(
-        slice.map(async (item, k) => ({
-          id: item.id,
-          meta: await createThumbAndDisplay(blobs[i + k]),
-        })),
-      );
-      const patch = new Map<
-        string,
-        { thumbUrl?: string; displayUrl?: string; width?: number; height?: number }
-      >();
-      for (const r of results) {
-        if (!r.meta.thumbUrl && !r.meta.displayUrl) continue;
-        patch.set(r.id, {
-          thumbUrl: r.meta.thumbUrl ?? undefined,
-          displayUrl: r.meta.displayUrl ?? undefined,
-          width: r.meta.width > 0 ? r.meta.width : undefined,
-          height: r.meta.height > 0 ? r.meta.height : undefined,
-        });
-      }
-      if (patch.size === 0) continue;
-      setOriginals((prev) => {
-        let changed = false;
-        const next = prev.map((o) => {
-          const p = patch.get(o.id);
-          if (!p) return o;
-          changed = true;
-          return { ...o, ...p };
-        });
-        // 生成期间该批已被删除：释放没人引用的缩略图 / 预览大图
-        if (!changed) {
-          patch.forEach((p) => {
-            if (p.thumbUrl) URL.revokeObjectURL(p.thumbUrl);
-            if (p.displayUrl) URL.revokeObjectURL(p.displayUrl);
+  const generateThumbsForOriginals = async (
+    items: PhotoItem[],
+    blobs: Blob[],
+    onProgress?: (done: number) => void,
+  ) => {
+    let done = 0;
+    const chunk = pickChunk(blobs);
+    for (let i = 0; i < items.length; i += chunk) {
+      await yieldToUi(); // 每批之间让出主线程，避免连续大画布把渲染线程压满
+      const slice = items.slice(i, i + chunk);
+      await Promise.all(
+        slice.map(async (item, k) => {
+          // 只出 480px 小图：解码 + 绘制 + 编码一次完成，成本低
+          const meta = await createScaledMeta(blobs[i + k], 480, [
+            { type: "image/webp", quality: 0.82 },
+            { type: "image/jpeg", quality: 0.85 },
+          ]);
+          if (!meta.url) return;
+          const { url, width, height } = meta;
+          setOriginals((prev) => {
+            const cur = prev.find((o) => o.id === item.id);
+            if (!cur) {
+              URL.revokeObjectURL(url); // 生成期间被删除
+              return prev;
+            }
+            if (cur.thumbUrl === url) return prev;
+            if (cur.thumbUrl) URL.revokeObjectURL(cur.thumbUrl);
+            return prev.map((o) =>
+              o.id === item.id
+                ? {
+                    ...o,
+                    thumbUrl: url,
+                    width: width > 0 ? width : o.width,
+                    height: height > 0 ? height : o.height,
+                  }
+                : o,
+            );
           });
-        }
-        return changed ? next : prev;
-      });
+        }),
+      );
+      done += slice.length;
+      onProgress?.(done);
     }
   };
 
@@ -272,50 +347,51 @@ function EditorLayout() {
   };
 
   /**
-   * 批量处理完成后，后台分批为成功结果生成缩略图 + 预览大图。
-   * 生成前卡片先显示占位，避免「处理结果」Tab 一次性解码所有全尺寸成品图。
+   * 批量处理完成后，后台分批为成功结果只生成缩略图（480px）；
+   * 预览大图同样改为点开该图时才生成，避免一次性重编码所有成品图。
    */
   const hydrateProcessedThumbs = async (
     entries: { mainId: string; url: string }[],
+    onFailed?: (mainId: string, reason: string) => void,
   ) => {
-    const CHUNK = 2;
-    for (let i = 0; i < entries.length; i += CHUNK) {
-      const slice = entries.slice(i, i + CHUNK);
-      const results = await Promise.all(
-        slice.map(async (e) => ({
-          mainId: e.mainId,
-          meta: await createThumbAndDisplay(e.url),
-        })),
-      );
-      const patch = new Map<
-        string,
-        { thumbUrl?: string; displayUrl?: string; width?: number; height?: number }
-      >();
-      for (const r of results) {
-        if (!r.meta.thumbUrl && !r.meta.displayUrl) continue;
-        patch.set(r.mainId, {
-          thumbUrl: r.meta.thumbUrl ?? undefined,
-          displayUrl: r.meta.displayUrl ?? undefined,
-          width: r.meta.width > 0 ? r.meta.width : undefined,
-          height: r.meta.height > 0 ? r.meta.height : undefined,
-        });
-      }
-      if (patch.size === 0) continue;
-      setProcessed((prev) => {
-        const next = { ...prev };
-        let changed = false;
-        for (const [id, p] of patch) {
-          const cur = next[id];
-          if (!cur) {
-            if (p.thumbUrl) URL.revokeObjectURL(p.thumbUrl);
-            if (p.displayUrl) URL.revokeObjectURL(p.displayUrl);
-            continue;
+    // 成品图体积普遍较大，固定保守并发
+    const chunk = 2;
+    for (let i = 0; i < entries.length; i += chunk) {
+      await yieldToUi();
+      const slice = entries.slice(i, i + chunk);
+      await Promise.all(
+        slice.map(async (e) => {
+          const meta = await createScaledMeta(e.url, 480, [
+            { type: "image/webp", quality: 0.82 },
+            { type: "image/jpeg", quality: 0.85 },
+          ]);
+          if (!meta.url) {
+            // 成品图连缩略图都生成不出来（解码失败或画布空白）：标记为异常，
+            // 避免「提示成功但成品是黑图」却没有任何提示
+            onFailed?.(e.mainId, "成品图校验失败（疑似空白图），请重新处理");
+            return;
           }
-          next[id] = { ...cur, ...p };
-          changed = true;
-        }
-        return changed ? next : prev;
-      });
+          const { url, width, height } = meta;
+          setProcessed((prev) => {
+            const cur = prev[e.mainId];
+            if (!cur) {
+              URL.revokeObjectURL(url);
+              return prev;
+            }
+            if (cur.thumbUrl === url) return prev;
+            if (cur.thumbUrl) URL.revokeObjectURL(cur.thumbUrl);
+            return {
+              ...prev,
+              [e.mainId]: {
+                ...cur,
+                thumbUrl: url,
+                width: width > 0 ? width : cur.width,
+                height: height > 0 ? height : cur.height,
+              },
+            };
+          });
+        }),
+      );
     }
   };
 
@@ -343,15 +419,8 @@ function EditorLayout() {
     e.preventDefault();
     dragCounter.current = 0;
     setDragActive(false);
-    const imageFiles = Array.from(e.dataTransfer.files).filter((f) =>
-      f.type.startsWith("image/"),
-    );
-    if (imageFiles.length === 0) {
-      message.warning("拖入的文件中没有图片");
-      return;
-    }
-    handleFiles(imageFiles);
-    message.success(`已拖入 ${imageFiles.length} 张图片`);
+    // 不再按 MIME 过滤（部分图片 type 为空）：统一交给 handleFiles 的魔数校验
+    handleFiles(Array.from(e.dataTransfer.files));
   };
 
   /** 当前选中的主原图 */
@@ -368,6 +437,53 @@ function EditorLayout() {
   /** 预览区显示的图：原图 Tab 显示原图；处理结果 Tab 显示其结果（未处理/失败时为 null，交给空态引导） */
   const currentImage =
     activeTab === "processed" ? currentResult : currentOrigin;
+
+  /**
+   * 预览大图懒生成：仅在某张图被选中预览时才生成 2048px 大图。
+   * 导入/处理阶段只出 480px 小图，避免为上百张图一次性重编码。
+   */
+  useEffect(() => {
+    if (!currentImage || currentImage.displayUrl) return;
+    const id = currentId ? toMainId(currentId) : null;
+    if (!id || displayPendingRef.current.has(id)) return;
+    displayPendingRef.current.add(id);
+    const scope = activeTab;
+    const sourceUrl = currentImage.url;
+    void (async () => {
+      try {
+        const meta = await createScaledMeta(sourceUrl, 2048);
+        if (!meta.url) return;
+        const { url, width, height } = meta;
+        const patch = (cur: PhotoItem): PhotoItem => ({
+          ...cur,
+          displayUrl: url,
+          width: width > 0 ? width : cur.width,
+          height: height > 0 ? height : cur.height,
+        });
+        if (scope === "origin") {
+          setOriginals((prev) => {
+            const has = prev.some((o) => o.id === id && o.url === sourceUrl);
+            if (!has) {
+              URL.revokeObjectURL(url); // 期间被删除/已替换
+              return prev;
+            }
+            return prev.map((o) => (o.id === id ? patch(o) : o));
+          });
+        } else {
+          setProcessed((prev) => {
+            const cur = prev[id];
+            if (!cur || cur.url !== sourceUrl) {
+              URL.revokeObjectURL(url);
+              return prev;
+            }
+            return { ...prev, [id]: patch(cur) };
+          });
+        }
+      } finally {
+        displayPendingRef.current.delete(id);
+      }
+    })();
+  }, [currentImage?.id, currentImage?.url, currentImage?.displayUrl, activeTab, currentId]);
 
   /** 当前主图 id（currentId 已是主 id，处理结果 id 也是主 id） */
   const currentMainId = currentId ? toMainId(currentId) : null;
@@ -450,7 +566,17 @@ function EditorLayout() {
         prev.map((o) => {
           if (o.id !== mainId) return o;
           if (o.url !== result.url) URL.revokeObjectURL(o.url);
-          return { ...o, url: result.url, size: result.size };
+          return {
+            ...o,
+            url: result.url,
+            size: result.size,
+            width: result.width > 0 ? result.width : o.width,
+            height: result.height > 0 ? result.height : o.height,
+            // 清掉旧缩略图 / 预览大图：它们还是按原图生成的，保留会导致预览区
+            // 继续展示老图（看起来"裁剪没效果"），新图后台补上
+            thumbUrl: undefined,
+            displayUrl: undefined,
+          };
         }),
       );
       refreshThumb(mainId, "origin", result.url);
@@ -461,7 +587,15 @@ function EditorLayout() {
         if (cur.url !== result.url) URL.revokeObjectURL(cur.url);
         return {
           ...prev,
-          [mainId]: { ...cur, url: result.url, size: result.size },
+          [mainId]: {
+            ...cur,
+            url: result.url,
+            size: result.size,
+            width: result.width > 0 ? result.width : cur.width,
+            height: result.height > 0 ? result.height : cur.height,
+            thumbUrl: undefined,
+            displayUrl: undefined,
+          },
         };
       });
       refreshThumb(mainId, "result", result.url);
@@ -969,41 +1103,32 @@ function EditorLayout() {
           continue;
         }
         try {
-          // 逐个预设链式合成，实现多水印叠加
-          let currentUrl = item.url;
-          let currentSize = item.size;
-          for (const preset of planPresets) {
-            const composed = await composeWatermark(
-              { ...item, url: currentUrl, size: currentSize },
-              preset,
-              {
-                position: resolveWatermarkPosition(
-                  preset,
-                  watermarkOrientation,
-                  plan.positions,
-                ),
-                seed: item.id,
-                dateIndex: imgIndex,
-                scale: resolveWatermarkScale(
-                  preset,
-                  watermarkOrientation,
-                  plan.scales,
-                ),
-                timeDigitSpacing,
-                dateDigitSpacing,
-                orientation: watermarkOrientation,
-              },
-            );
-            // 释放中间合成结果的临时 URL（保留原图 URL）
-            if (currentUrl !== item.url) URL.revokeObjectURL(currentUrl);
-            currentUrl = composed.url;
-            currentSize = composed.blob.size;
-          }
+          // 多水印叠加：底图只解码一次、同一张画布依次叠加、只编码一次
+          const composed = await composeWatermarkChain({ ...item }, planPresets.map((preset) => ({
+            preset,
+            opts: {
+              position: resolveWatermarkPosition(
+                preset,
+                watermarkOrientation,
+                plan.positions,
+              ),
+              seed: item.id,
+              dateIndex: imgIndex,
+              scale: resolveWatermarkScale(
+                preset,
+                watermarkOrientation,
+                plan.scales,
+              ),
+              timeDigitSpacing,
+              dateDigitSpacing,
+              orientation: watermarkOrientation,
+            },
+          })));
           nextMap[item.id] = {
             ...item,
             id: toResultId(item.id),
-            url: currentUrl,
-            size: currentSize,
+            url: composed.url,
+            size: composed.blob.size,
             // 结果缩略图在后台单独生成，避免把原图缩略错当作成品图
             thumbUrl: undefined,
           };
@@ -1012,6 +1137,8 @@ function EditorLayout() {
           failMap[item.id] = reason;
           nextMap[item.id] = null;
         }
+        // 每张之间让出主线程：让上一张的大画布有机会被回收，降低 GPU 上下文丢失概率
+        await yieldToUi();
       }
     } finally {
       setProcessing(false);
@@ -1020,7 +1147,8 @@ function EditorLayout() {
     setProcessed(nextMap);
     setFailures(failMap);
     setActiveTab("processed");
-    // 后台分批为成功结果生成缩略图（不阻塞 UI）
+    // 后台分批为成功结果生成缩略图（不阻塞 UI）；
+    // 生成失败的（解码失败 / 画布空白）会被标成异常，避免静默产出黑图
     void hydrateProcessedThumbs(
       succeeded
         .map((o) => {
@@ -1028,6 +1156,11 @@ function EditorLayout() {
           return r ? { mainId: o.id, url: r.url } : null;
         })
         .filter((e): e is { mainId: string; url: string } => e !== null),
+      (mainId, reason) => {
+        setFailures((prev) =>
+          prev[mainId] ? prev : { ...prev, [mainId]: reason },
+        );
+      },
     );
     // 处理完成优先选中第一张成功的；全部失败则停留在当前原图（空态展示失败原因）
     setCurrentId(
@@ -1277,6 +1410,31 @@ function EditorLayout() {
         onWatermarkCurrent={runWatermarkCurrent}
       />
 
+      {importProgress && (
+        <div className="import-progress-bar">
+          <div className="import-progress-text">
+            {importProgress.phase === "validating"
+              ? "正在校验文件…"
+              : "正在生成缩略图…"}
+            <span className="import-progress-count">
+              {importProgress.done} / {importProgress.total} 张
+              {importProgress.skipped > 0 &&
+                ` · 已跳过 ${importProgress.skipped} 张`}
+            </span>
+          </div>
+          <Progress
+            percent={
+              importProgress.total > 0
+                ? Math.round((importProgress.done / importProgress.total) * 100)
+                : 0
+            }
+            size="small"
+            showInfo={false}
+            strokeColor={{ from: "#2b8fff", to: "#7c6cff" }}
+          />
+        </div>
+      )}
+
       <div className="editor-body">
         <ToolPanel
           presets={watermarkPresets}
@@ -1298,11 +1456,11 @@ function EditorLayout() {
           onCropApplied={runCropApply}
           watermarkPresets={currentEffectivePresets}
           watermarkEnabled={currentPlan.presetIds.length > 0 && activeTab !== "processed"}
-          watermarkPositions={currentPlan.positions ?? {}}
+          watermarkPositions={currentPlan.positions ?? EMPTY_POSITIONS}
           watermarkOrientation={watermarkOrientation}
           onWatermarkOrientationChange={setWatermarkOrientation}
           onWatermarkPositionChange={runWatermarkPositionChange}
-          watermarkScales={currentPlan.scales ?? {}}
+          watermarkScales={currentPlan.scales ?? EMPTY_SCALES}
           onWatermarkScaleChange={runWatermarkScaleChange}
           timeDigitSpacing={timeDigitSpacing}
           onTimeDigitSpacingChange={setTimeDigitSpacing}

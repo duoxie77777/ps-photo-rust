@@ -96,6 +96,7 @@ body {
 
 /* ===== 整体布局 ===== */
 .editor {
+  position: relative;
   display: flex;
   flex-direction: column;
   height: 100vh;
@@ -405,6 +406,17 @@ body {
   --wm-composed-dy: 0px;
   transform: translate(var(--wm-composed-dx), var(--wm-composed-dy))
     scale(var(--wm-zoom, 1));
+  /* 未解码完成前保持透明，解码完再淡入：避免切换/重合成时闪白块。
+     transform 过渡与底图（.preview-canvas > img 的 0.15s）保持一致，
+     否则缩放时底图动、成品图瞬跳，短时间看起来像两层 */
+  opacity: 0;
+  transition:
+    opacity 120ms linear,
+    transform 0.15s;
+}
+
+.preview-canvas > img.wm-composed.ready {
+  opacity: 1;
 }
 
 .checkerboard {
@@ -2818,4 +2830,41 @@ body {
 }
 .ip-clear-btn.ant-btn[disabled] {
   color: #5a5f6b;
+}
+
+/* ===== 导入进度条（顶部栏下方浮层） ===== */
+.import-progress-bar {
+  position: absolute;
+  z-index: 60;
+  top: 68px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(420px, 60vw);
+  padding: 10px 14px 8px;
+  background: rgba(32, 35, 42, 0.96);
+  border: 1px solid rgba(43, 143, 255, 0.35);
+  border-radius: 10px;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(8px);
+  animation: ui-rise 0.2s ease-out both;
+}
+.import-progress-text {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 6px;
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+}
+.import-progress-count {
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 400;
+  white-space: nowrap;
+}
+.import-progress-bar .ant-progress {
+  line-height: 1;
+  margin: 0;
 }

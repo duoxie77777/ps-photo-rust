@@ -7,6 +7,7 @@ import { resolveGeoInfoTimeText } from "./GeoInfoLogo";
 import { digitCharsOf, loadNumberGlyph } from "./numberGlyphs";
 import dingwei3Url from "../assets/dingwei3.png";
 import { resolveCaptionLetterSpacing } from "./watermarkStore";
+import { drawSourceChecked, loadDecoded, releaseCanvas, sourceSize } from "./canvasSafe";
 import type {
   DatetimeLogoValues,
   GeoInfoLogoValues,
@@ -400,10 +401,17 @@ async function drawDatetimeLogo(
 ) {
   const def = todayParts();
   const now = new Date();
+  // 时间/日期必须严格符合格式才能拆出数字字形；
+  // 否则（编辑保存后字段缺失、值被清空、格式异常）一律回退当前时刻/今天，
+  // 避免 split 出 undefined 导致数字字形加载不到、水印内容整块变空。
+  const rawTime = resolveDatetimeTime(cfg, seed);
+  const rawDate = resolveDatetimeDate(cfg, dateIndex);
   const time =
-    resolveDatetimeTime(cfg, seed) ??
-    `${pad2(now.getHours())}:${pad2(now.getMinutes())}`;
-  const date = resolveDatetimeDate(cfg, dateIndex) ?? def.date;
+    rawTime && /^\d{1,2}:\d{1,2}$/.test(rawTime)
+      ? rawTime
+      : `${pad2(now.getHours())}:${pad2(now.getMinutes())}`;
+  const date =
+    rawDate && /^\d{4}-\d{1,2}-\d{1,2}$/.test(rawDate) ? rawDate : def.date;
   const week = resolveDatetimeWeek(cfg, dateIndex) ?? def.week;
   const location = cfg.location ?? "厦门市·厦门华澄制药有限公司";
 
@@ -676,6 +684,66 @@ function canvasToBlob(
   });
 }
 
+/** 底图准备结果：已画好底图、可直接叠加水印的画布 */
+interface ComposeBase {
+  canvas: HTMLCanvasElement;
+  ctx: CanvasRenderingContext2D;
+  canvasW: number;
+  canvasH: number;
+}
+
+/**
+ * 准备底图：解码 → 尺寸收敛 → 绘制 → 空白校验。
+ * 只做一次，多个水印共用同一张画布叠加。
+ */
+async function prepareBase(
+  image: PhotoItem,
+  maxDim?: number,
+): Promise<ComposeBase> {
+  const probe = await loadDecoded(image.url);
+  const { w: W, h: H } = sourceSize(probe);
+  if (W === 0 || H === 0) throw new Error("图片尺寸无效");
+
+  // 超大图保护：最长边与总像素双上限。
+  // 画布过大（或连续创建多个大画布）会触发 WebView2 的 GPU 上下文丢失，
+  // 表现为 drawImage 画不上 → 成品/导出变成黑图，这里先把它压在安全范围内。
+  let canvasW = W;
+  let canvasH = H;
+  const MAX_EDGE = 8192;
+  const MAX_PIXELS = 40_000_000; // 约 4000 万像素
+  const limit = Math.min(
+    MAX_EDGE,
+    maxDim && maxDim > 0 ? maxDim : MAX_EDGE,
+  );
+  let shrink = Math.min(1, limit / Math.max(W, H));
+  const pixels = W * H * shrink * shrink;
+  if (pixels > MAX_PIXELS) shrink *= Math.sqrt(MAX_PIXELS / pixels);
+  if (shrink < 1) {
+    canvasW = Math.max(1, Math.round(W * shrink));
+    canvasH = Math.max(1, Math.round(H * shrink));
+  }
+
+  // 底图绘制 + 空白校验（内部会自动重建画布 / 重新解码重试一次）
+  const drawn = await drawSourceChecked(image.url, canvasW, canvasH);
+  if (!drawn) throw new Error("图片绘制失败（画布为空），请重试或减少同批处理张数");
+  return { canvas: drawn.canvas, ctx: drawn.ctx, canvasW, canvasH };
+}
+
+/** 编码输出并释放画布 */
+async function finalizeBase(
+  base: ComposeBase,
+  image: PhotoItem,
+  opts: Pick<ComposeOptions, "format" | "quality">,
+): Promise<ComposeResult> {
+  // PNG 无损：预览合成用，避免 JPEG 二次压缩导致半透明水印区域色偏/发灰
+  const mime = opts.format === "png" ? "image/png" : pickMime(image.name);
+  const blob = await canvasToBlob(base.canvas, mime, opts.quality);
+  // 编码完立刻释放画布显存/内存，批量处理时避免大画布堆积把 GPU 上下文挤掉
+  releaseCanvas(base.canvas);
+  const url = URL.createObjectURL(blob);
+  return { url, blob, width: base.canvasW, height: base.canvasH };
+}
+
 /**
  * 将水印合成到图片上，返回带水印的新图。
  * 位置：opts.position 为水印块中心相对图片的百分比（与预览拖拽值一致）；
@@ -687,31 +755,35 @@ export async function composeWatermark(
   preset: WatermarkPreset,
   opts: ComposeOptions,
 ): Promise<ComposeResult> {
-  const img = await loadImage(image.url);
-  const W = img.naturalWidth;
-  const H = img.naturalHeight;
-  if (W === 0 || H === 0) throw new Error("图片尺寸无效");
+  const base = await prepareBase(image, opts.maxDim);
+  await drawPresetOn(base, preset, opts);
+  return await finalizeBase(base, image, opts);
+}
 
-  // 超大图保护：最长边超过 8192 时等比缩小；预览可传 maxDim 用小尺寸加速编码
-  let canvasW = W;
-  let canvasH = H;
-  const MAX = 8192;
-  const limit = Math.min(
-    MAX,
-    opts.maxDim && opts.maxDim > 0 ? opts.maxDim : MAX,
-  );
-  if (Math.max(W, H) > limit) {
-    const shrink = limit / Math.max(W, H);
-    canvasW = Math.round(W * shrink);
-    canvasH = Math.round(H * shrink);
+/**
+ * 多水印叠加（性能版）：底图只解码一次、所有水印依次画在同一张画布上、最后只编码一次。
+ * 相比「每个预设各合成一张再串联」，省掉 N−1 次全尺寸编码 + N−1 次重新解码，
+ * 叠加越多越明显，同时避免中间结果反复压缩带来的画质损失。
+ */
+export async function composeWatermarkChain(
+  image: PhotoItem,
+  items: Array<{ preset: WatermarkPreset; opts: ComposeOptions }>,
+): Promise<ComposeResult> {
+  if (items.length === 0) throw new Error("没有需要叠加的水印");
+  const base = await prepareBase(image, items[0].opts.maxDim);
+  for (const it of items) {
+    await drawPresetOn(base, it.preset, it.opts);
   }
+  return await finalizeBase(base, image, items[0].opts);
+}
 
-  const canvas = document.createElement("canvas");
-  canvas.width = canvasW;
-  canvas.height = canvasH;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) throw new Error("无法创建画布");
-  ctx.drawImage(img, 0, 0, canvasW, canvasH);
+/** 在已画好底图的画布上叠加单个水印 */
+async function drawPresetOn(
+  base: ComposeBase,
+  preset: WatermarkPreset,
+  opts: ComposeOptions,
+) {
+  const { ctx, canvasW, canvasH } = base;
 
   // 水印比例系数：图片宽度 / 参考宽度 × 倍率
   const factor = (canvasW / WATERMARK_REF_WIDTH) * ((opts.scale ?? 100) / 100);
@@ -865,12 +937,6 @@ export async function composeWatermark(
     );
   }
 
-  // 恢复无滤镜，避免影响后续绘制
+  // 恢复无滤镜：多水印共用同一画布，必须清掉再画下一个
   ctx.filter = "none";
-
-  // PNG 无损：预览合成用，避免 JPEG 二次压缩导致半透明水印区域色偏/发灰
-  const mime = opts.format === "png" ? "image/png" : pickMime(image.name);
-  const blob = await canvasToBlob(canvas, mime, opts.quality);
-  const url = URL.createObjectURL(blob);
-  return { url, blob, width: canvasW, height: canvasH };
 }

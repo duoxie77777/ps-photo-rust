@@ -1,7 +1,6 @@
 import { App as AntApp, ConfigProvider, theme } from "antd";
 import zhCN from "antd/locale/zh_CN";
 import EditorLayout from "./components/EditorLayout";
-import LicenseGate from "./components/LicenseGate";
 import "./App.css";
 
 function App() {
@@ -45,9 +44,7 @@ function App() {
       }}
     >
       <AntApp>
-        <LicenseGate>
-          <EditorLayout />
-        </LicenseGate>
+        <EditorLayout />
       </AntApp>
     </ConfigProvider>
   );

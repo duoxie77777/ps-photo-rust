@@ -33,7 +33,7 @@ import GeoInfoLogo, {
   validateGeoInfoValues,
 } from "./GeoInfoLogo";
 import {
-  composeWatermark,
+  composeWatermarkChain,
   WATERMARK_REF_WIDTH,
   WATERMARK_BLUR_PX_LOGO,
   WATERMARK_BLUR_PX_TEXT,
@@ -458,6 +458,8 @@ function DatetimeEditModal({
           {values.timeMode === "range" && !timeError && (
             <span className="datetime-edit-hint">
               每张图片将随机生成区间内的一个时间
+              <br />
+              支持跨夜区间，如 23:00 ~ 01:00
             </span>
           )}
         </div>
@@ -762,6 +764,8 @@ function GeoInfoEditModal({
           {values.timeMode === "range" && !errors.time && (
             <span className="datetime-edit-hint">
               每张图片将随机生成区间内的一个时间
+              <br />
+              支持跨夜区间，如 23:00 ~ 01:00
             </span>
           )}
         </div>
@@ -1510,6 +1514,63 @@ function PreviewArea({
   const [naturalSize, setNaturalSize] = useState<{ w: number; h: number } | null>(null);
   /** 当前活跃水印 ID（大小滑块与状态栏跟随它；点选水印后切换） */
   const [activeId, setActiveId] = useState<string | null>(null);
+  /**
+   * 底图在画布中的布局尺寸（CSS px，不含 zoom 的 transform 缩放）。
+   * 合成成品图的分辨率有上限（maxDim ≤ 1600），而预览区的 CSS 只会缩小不会放大，
+   * 窗口从小拖大后成品图仍按自己的像素数显示 → 比底图小、居中叠在上面（"两层"）。
+   * 这里把实测尺寸硬绑给成品图，任何窗口尺寸下都与底图逐像素重叠。
+   */
+  const [baseDisplaySize, setBaseDisplaySize] = useState<{ w: number; h: number } | null>(
+    null,
+  );
+  /** 预览画布尺寸：窗口最大化/缩放后据此重新合成，恢复成品图分辨率 */
+  const [canvasSize, setCanvasSize] = useState<{ w: number; h: number } | null>(null);
+
+  useLayoutEffect(() => {
+    const img = imgRef.current;
+    if (!img) return;
+    const update = () => {
+      const w = img.offsetWidth;
+      const h = img.offsetHeight;
+      if (w > 0 && h > 0) {
+        setBaseDisplaySize((prev) =>
+          prev && prev.w === w && prev.h === h ? prev : { w, h },
+        );
+      }
+    };
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(img);
+    window.addEventListener("resize", update);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener("resize", update);
+    };
+  }, [image]);
+
+  useEffect(() => {
+    const el = canvasRef.current;
+    if (!el) return;
+    let timer = 0;
+    const update = () => {
+      const w = el.clientWidth;
+      const h = el.clientHeight;
+      if (w > 0 && h > 0) {
+        setCanvasSize((prev) => (prev && prev.w === w && prev.h === h ? prev : { w, h }));
+      }
+    };
+    update();
+    const ro = new ResizeObserver(() => {
+      // 窗口拖拽/最大化时尺寸高频变化，防抖后再触发一次重合成
+      clearTimeout(timer);
+      timer = window.setTimeout(update, 150);
+    });
+    ro.observe(el);
+    return () => {
+      clearTimeout(timer);
+      ro.disconnect();
+    };
+  }, []);
 
   /**
    * 合成预览：叠加水印时，预览底图直接显示与「处理」完全一致的合成结果
@@ -1518,17 +1579,37 @@ function PreviewArea({
    */
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const previewUrlRef = useRef<string | null>(null);
+  /** 合成图是否已解码完成：用于淡入，避免未解码时闪一下白块 */
+  const [composedReady, setComposedReady] = useState(false);
+  /**
+   * 上一次合成是否失败：失败时把编辑层从"透明交互层"降级回"可见水印"，
+   * 否则会出现「水印本体看不见、只剩删除/编辑按钮」的假象。
+   */
+  const [composeFailed, setComposeFailed] = useState(false);
   /** 当前合成图对应的原图 URL（用于判断"切图"与"仅参数变化"） */
   const composedForUrlRef = useRef<string | null>(null);
   const composeSeqRef = useRef(0);
   /** 拖拽交互中：缩短合成防抖，让合成成品图实时跟随水印位置（所见即所得） */
   const [interacting, setInteracting] = useState(false);
 
+  /**
+   * 合成结果缓存（签名 → 成品 URL）：
+   * 来回切图、把参数调回原值时直接复用上次结果，省掉一次解码 + PNG 编码。
+   */
+  const composeCacheRef = useRef<Map<string, string>>(new Map());
+  const COMPOSE_CACHE_MAX = 3;
+
   const applyPreviewUrl = (url: string | null) => {
     if (previewUrlRef.current && previewUrlRef.current !== url) {
-      URL.revokeObjectURL(previewUrlRef.current);
+      const revoked = previewUrlRef.current;
+      // 同步清理缓存里指向该 URL 的记录，避免之后复用已释放的地址
+      composeCacheRef.current.forEach((v, k) => {
+        if (v === revoked) composeCacheRef.current.delete(k);
+      });
+      URL.revokeObjectURL(revoked);
     }
     previewUrlRef.current = url;
+    setComposedReady(false);
     setPreviewUrl(url);
   };
 
@@ -1568,18 +1649,35 @@ function PreviewArea({
       Math.max(640, Math.ceil(cssMax * (window.devicePixelRatio || 1))),
     );
     const seq = composeSeqRef.current;
+    // 本次合成的签名：图片与参数完全一样时直接复用上次结果，省掉一次解码 + PNG 编码。
+    // 必须带上每个预设的 config 内容：时间/日期/星期/地点/时间模式等编辑项都在这里，
+    // 否则改完水印内容签名不变、会直接复用旧成品图（表现为"编辑保存后水印没变化/没了"）。
+    const signature = [
+      image.url,
+      imageIndex,
+      maxDim,
+      watermarkPresets.map((p) => `${p.id}:${JSON.stringify(p.config ?? {})}`).join("+"),
+      JSON.stringify(watermarkPositions),
+      JSON.stringify(watermarkScales),
+      watermarkOrientation,
+      timeDigitSpacing,
+      dateDigitSpacing,
+    ].join("|");
     const timer = setTimeout(async () => {
       try {
+        const cached = composeCacheRef.current.get(signature);
+        if (cached) {
+          if (seq === composeSeqRef.current) applyPreviewUrl(cached);
+          return;
+        }
         // 预览合成同样从降采样大图起步：视觉与导出一致（百分比定位、同比例），
         // 但解码/绘制成本显著低于全尺寸原图，避免大图上反复合成造成卡死
-        let url = image.displayUrl ?? image.url;
-        let composed = false;
-        // 与 handleProcess 相同的链式合成（多水印按选中顺序叠加）
-        for (const preset of watermarkPresets) {
-          const result = await composeWatermark(
-            { ...image, url, size: 0 },
+        // 与 handleProcess 同一条管线：底图一次解码、多水印同画布叠加、只编码一次
+        const result = await composeWatermarkChain(
+          { ...image, url: image.displayUrl ?? image.url, size: 0 },
+          watermarkPresets.map((preset) => ({
             preset,
-            {
+            opts: {
               position: resolveWatermarkPosition(
                 preset,
                 watermarkOrientation,
@@ -1595,28 +1693,37 @@ function PreviewArea({
               // 位置/大小是百分比，与全尺寸导出一致（所见即所得）
               format: "png",
               maxDim,
-            }
-          );
-          if (seq !== composeSeqRef.current) {
-            // 已被更新的合成取代，丢弃本次结果
-            URL.revokeObjectURL(result.url);
-            return;
-          }
-          if (composed) URL.revokeObjectURL(url);
-          composed = true;
-          url = result.url;
-        }
+            },
+          }))
+        );
         if (seq !== composeSeqRef.current) {
-          URL.revokeObjectURL(url);
+          // 已被更新的合成取代，丢弃本次结果
+          URL.revokeObjectURL(result.url);
           return;
         }
-        applyPreviewUrl(url);
+        // 入缓存（限量），下次同样参数直接复用
+        const cache = composeCacheRef.current;
+        cache.set(signature, result.url);
+        if (cache.size > COMPOSE_CACHE_MAX) {
+          const oldestKey = cache.keys().next().value as string | undefined;
+          if (oldestKey !== undefined && oldestKey !== signature) {
+            const oldestUrl = cache.get(oldestKey);
+            cache.delete(oldestKey);
+            if (oldestUrl && oldestUrl !== previewUrlRef.current)
+              URL.revokeObjectURL(oldestUrl);
+          }
+        }
+        applyPreviewUrl(result.url);
+        // 合成成功：恢复正常（编辑层继续作为透明交互层，视觉由成品图提供）
+        setComposeFailed(false);
       } catch {
-        // 合成失败：保留原图预览，编辑层仍可操作
+        // 合成失败：降级为普通编辑层（DOM 水印重新可见），
+        // 避免"合成图没有 + 编辑层又透明"导致水印彻底看不见、只剩按钮
+        setComposeFailed(true);
       }
     }, delay);
     return () => clearTimeout(timer);
-  }, [image, syntheticPreview, watermarkPresets, watermarkPositions, watermarkOrientation, watermarkScales, timeDigitSpacing, dateDigitSpacing, interacting]);
+  }, [image, syntheticPreview, watermarkPresets, watermarkPositions, watermarkOrientation, watermarkScales, timeDigitSpacing, dateDigitSpacing, interacting, canvasSize]);
 
   // 卸载时释放合成结果
   useEffect(
@@ -1774,11 +1881,21 @@ function PreviewArea({
               <img
                 src={previewUrl}
                 alt=""
-                className="wm-composed"
+                className={`wm-composed${composedReady ? " ready" : ""}`}
                 draggable={false}
+                onLoad={() => setComposedReady(true)}
                 // 缩放交给 CSS 变量 --wm-zoom 驱动，位置偏移在 App.css 的
-                // --wm-composed-dx / --wm-composed-dy 调整（px）
-                style={{ "--wm-zoom": zoom / 100 } as CSSProperties}
+                // --wm-composed-dx / --wm-composed-dy 调整（px）；
+                // 宽高硬绑底图实测布局尺寸（未经 transform 缩放），
+                // 避免成品图分辨率小于窗口时比底图小、叠成"两层"
+                style={
+                  {
+                    "--wm-zoom": zoom / 100,
+                    ...(baseDisplaySize
+                      ? { width: baseDisplaySize.w, height: baseDisplaySize.h }
+                      : null),
+                  } as CSSProperties
+                }
               />
             )}
             {watermarkEnabled &&
@@ -1813,7 +1930,7 @@ function PreviewArea({
                   seed={image.id}
                   dateIndex={imageIndex}
                   onFocus={() => setActiveId(preset.id)}
-                  synthetic={syntheticPreview}
+                  synthetic={syntheticPreview && !composeFailed}
                   onInteractingChange={(v) => {
                     // 合成预览模式：拖拽全程只显示合成成品图（所见即所得），
                     // 不进入"跟手窗口"，合成 effect 以短防抖实时重绘跟随

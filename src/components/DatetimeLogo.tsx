@@ -36,8 +36,10 @@ export function validateDatetimeValues(
         const [h, m] = t.split(":").map(Number);
         return h * 60 + m;
       };
-      if (toMin(values.timeStart!) >= toMin(values.timeEnd!)) {
-        errors.time = "结束时间必须晚于开始时间";
+      // 支持跨夜：开始 > 结束 视为 start→24:00 + 0:00→end（如 23:00~01:00）
+      // 仅当两者完全相同时才算无效（区间为空）
+      if (toMin(values.timeStart!) === toMin(values.timeEnd!)) {
+        errors.time = "开始与结束时间不能相同";
       }
     }
   } else if (!timeRe.test(values.time.trim())) {
@@ -75,6 +77,7 @@ function hashSeed(seed: string): number {
 /**
  * 按种子在 [start, end] 时间区间内生成确定性随机时间（HH:mm）。
  * 同一图片（种子相同）结果稳定，不同图片结果不同。
+ * 支持跨夜：当 end < start 时视为 start→24:00 + 0:00→end（如 23:00~01:00）。
  */
 export function randomTimeInRange(
   seed: string,
@@ -85,10 +88,17 @@ export function randomTimeInRange(
     const [h, m] = t.split(":").map(Number);
     return h * 60 + m;
   };
+  const MINUTES_PER_DAY = 24 * 60;
   const startMin = toMin(start);
   const endMin = toMin(end);
-  const span = Math.max(endMin - startMin + 1, 1);
-  const min = startMin + (hashSeed(seed) % span);
+  // 跨夜 = (24:00 - start) + end，跨过去的一整圈都算在区间里
+  const span =
+    endMin >= startMin
+      ? endMin - startMin + 1
+      : MINUTES_PER_DAY - startMin + endMin + 1;
+  const offset = hashSeed(seed) % Math.max(span, 1);
+  let min = startMin + offset;
+  if (min >= MINUTES_PER_DAY) min -= MINUTES_PER_DAY;
   return `${pad2(Math.floor(min / 60))}:${pad2(min % 60)}`;
 }
 
